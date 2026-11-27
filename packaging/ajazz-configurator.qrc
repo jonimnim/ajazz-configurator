@@ -1,0 +1,9 @@
+<RCC>
+  <qresource prefix="/icons">
+    <file alias="ajazz-configurator.png">icons/ajazz-configurator.png</file>
+  </qresource>
+  <qresource prefix="/styles">
+    <file>workspace.qss</file>
+    <file>en.json</file>
+  </qresource>
+</RCC>

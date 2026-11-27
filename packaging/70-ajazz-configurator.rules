@@ -1,0 +1,6 @@
+# Only the vendor protocol and display interfaces of the wired MK87, selected by USB interface number.
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="02|03", ENV{.MK87_CONFIG_INTERFACE}="1"
+ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="8047", ENV{.MK87_CONFIG_INTERFACE}=="1", TAG+="uaccess"
+# The receiver exposes keyboard, mouse, and other collections. Only interface 03 carries configuration.
+ACTION=="add|change", SUBSYSTEM=="hidraw", SUBSYSTEMS=="usb", ATTRS{bInterfaceNumber}=="03", ENV{.MK87_RECEIVER_INTERFACE}="1"
+ACTION=="add|change", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0c45", ATTRS{idProduct}=="fefe", ATTRS{product}=="2.4G Dongle", ENV{.MK87_RECEIVER_INTERFACE}=="1", TAG+="uaccess"

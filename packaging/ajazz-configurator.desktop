@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AjazzConfigurator
+Comment=Configure supported AJAZZ keyboards
+Exec=ajazz-configurator
+Icon=ajazz-configurator
+Categories=Settings;HardwareSettings;
+Terminal=false
