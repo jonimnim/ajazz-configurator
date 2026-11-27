@@ -25,9 +25,12 @@ public:
     UsbChannel channel() const { return channel_; }
     bool viaReceiver() const { return channel_ == UsbChannel::Receiver; }
     DeviceState readState();
+    QByteArray readDeviceInfo();
     QByteArray applyLayer(bool functionLayer, const QByteArray& baseline, const QByteArray& edited);
     QByteArray readLiveColors();
     QByteArray applyLighting(const QByteArray& edited);
+    void startLightingFrames(const QByteArray& effect);
+    void sendLightingFrame(int red, int green, int blue);
     QByteArray applyColors(const QByteArray& baseline, const QByteArray& edited);
     QVector<QByteArray> readMacros();
     void applyMacros(const QVector<QByteArray>& baseline, const QVector<QByteArray>& edited);
@@ -36,6 +39,7 @@ public:
     void factoryReset();
 
 private:
+    void updateReceiverBattery(QByteArray& info);
     QByteArray exchange(int command, int address, int size, const QByteArray& out = {}, bool finish = true);
     int receiverBattery();
     const DeviceModel* model_;

@@ -11,12 +11,14 @@ add_executable(ajazz-configurator WIN32
     src/main.cpp
     src/main_window.cpp
     src/widgets/color_wheel.cpp
+    src/widgets/key_tester.cpp
     src/widgets/macro_editor.cpp
     src/widgets/screen_editor.cpp
     src/widgets/preferences.cpp
     src/models/mk87/keyboard.cpp
     src/core/device_model.cpp
     src/core/single_instance.cpp
+    src/core/autostart.cpp
     src/models/mk87/layout.cpp
     src/models/mk87/lighting_preview.cpp
     src/models/mk87/actions.cpp

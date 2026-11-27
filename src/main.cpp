@@ -44,6 +44,15 @@ int exerciseReceiver(Keyboard& keyboard) {
     effect[0] = 0;
     if (byteAt(keyboard.applyLighting(effect), 9) != 1)
         throw std::runtime_error("Receiver lighting off test failed");
+    effect[0] = 1;
+    effect[1] = char(255);
+    effect[2] = char(140);
+    effect[3] = char(64);
+    effect[8] = 0;
+    effect[9] = 6;
+    const auto steady = keyboard.applyLighting(effect);
+    if (steady.left(4) != effect.left(4) || steady[8] != effect[8])
+        throw std::runtime_error("Receiver steady color test failed");
     auto palette = initial.colors;
     palette.replace(49 * 4, 4, keyEntry(49, 255, 0, 0));
     if (keyboard.applyColors(initial.colors, palette) != palette)
@@ -76,6 +85,35 @@ int verifyConnection(UsbChannel channel) {
 
 int exercise(Keyboard& keyboard) {
     QTextStream output(stdout);
+    LightingSchedule schedule;
+    const QDate testDate(2026, 11, 27);
+    const auto periodAt = [&schedule, testDate](int hour, int minute) {
+        return schedule.periodAt(QDateTime(testDate, QTime(hour, minute), Qt::UTC));
+    };
+    if (periodAt(0, 0) != LightingSchedule::Period(testDate.addDays(-1), false)
+        || periodAt(7, 59) != LightingSchedule::Period(testDate.addDays(-1), false)
+        || periodAt(8, 0) != LightingSchedule::Period(testDate, true)
+        || periodAt(21, 59) != LightingSchedule::Period(testDate, true)
+        || periodAt(22, 0) != LightingSchedule::Period(testDate, false))
+        throw std::runtime_error("Lighting schedule boundary test failed");
+    schedule.dayColor = QColor(240, 200, 0);
+    schedule.nightColor = QColor(0, 40, 120);
+    const auto colorAt = [&schedule, testDate](int hour, int minute) {
+        return schedule.colorAt(QDateTime(testDate, QTime(hour, minute), Qt::UTC));
+    };
+    if (colorAt(8, 0) != schedule.dayColor || colorAt(22, 0) != schedule.nightColor
+        || colorAt(11, 30) != QColor(180, 160, 30) || colorAt(15, 0) != QColor(120, 120, 60)
+        || colorAt(3, 0) != QColor(120, 120, 60))
+        throw std::runtime_error("Lighting schedule RGB transition test failed");
+    schedule.dayStart = QTime(22, 0);
+    schedule.nightStart = QTime(8, 0);
+    if (periodAt(7, 59) != LightingSchedule::Period(testDate.addDays(-1), true)
+        || periodAt(8, 0) != LightingSchedule::Period(testDate, false)
+        || periodAt(22, 0) != LightingSchedule::Period(testDate, true))
+        throw std::runtime_error("Lighting schedule crossing midnight test failed");
+    if (colorAt(3, 0) != QColor(120, 120, 60) || colorAt(18, 30) != QColor(180, 160, 30))
+        throw std::runtime_error("Lighting schedule reversed RGB transition test failed");
+
     const auto state = keyboard.readState();
     auto macros = keyboard.readMacros();
     auto edited = state.layers[1];
@@ -86,6 +124,11 @@ int exercise(Keyboard& keyboard) {
     effect[9] = 4;
     if (byteAt(keyboard.applyLighting(effect), 9) != 4)
         throw std::runtime_error("RGB effect test failed");
+    keyboard.startLightingFrames(effect);
+    keyboard.sendLightingFrame(42, 116, 187);
+    if (keyboard.readLiveColors().mid(49 * 4, 4) != keyEntry(49, 42, 116, 187))
+        throw std::runtime_error("USB live lighting frame test failed");
+    keyboard.applyLighting(effect);
     auto colors = state.colors;
     colors.replace(49 * 4, 4, keyEntry(49, 255, 0, 0));
     if (keyboard.applyColors(state.colors, colors) != colors)
@@ -174,10 +217,15 @@ int main(int argc, char** argv) {
     applyTheme(QSettings().value("interface/theme", 0).toInt());
     const QIcon icon(":/icons/ajazz-configurator.png");
     app.setWindowIcon(icon);
-    MainWindow window(app.arguments().contains("--demo"));
+    const bool autostart = app.arguments().contains("--autostart");
+    QSystemTrayIcon tray(icon);
+    tray.show();
+    MainWindow window(app.arguments().contains("--demo"), &tray, !autostart);
 
     QMenu trayMenu;
     auto* toggle = trayMenu.addAction(ui("Открыть конфигуратор"));
+    auto* profiles = trayMenu.addMenu(ui("Профили"));
+    QObject::connect(profiles, &QMenu::aboutToShow, &window, [&window, profiles] { window.updateTrayProfiles(profiles); });
     trayMenu.addSeparator();
     auto* quit = trayMenu.addAction(ui("Выход"));
 
@@ -210,7 +258,6 @@ int main(int argc, char** argv) {
     QObject::connect(toggle, &QAction::triggered, &window, toggleWindow);
     QObject::connect(quit, &QAction::triggered, &window, &MainWindow::closeForExit);
 
-    QSystemTrayIcon tray(icon);
     tray.setToolTip("AjazzConfigurator");
     tray.setContextMenu(&trayMenu);
     QObject::connect(&tray, &QSystemTrayIcon::activated, &window,
@@ -218,7 +265,11 @@ int main(int argc, char** argv) {
         if (reason == QSystemTrayIcon::Trigger && window.isEnabled())
             toggleWindow();
     });
-    tray.show();
-    window.show();
+    if (autostart && QSettings().value("interface/startMinimized", false).toBool()) {
+        if (!QSystemTrayIcon::isSystemTrayAvailable())
+            window.showMinimized();
+    } else {
+        window.show();
+    }
     return app.exec();
 }

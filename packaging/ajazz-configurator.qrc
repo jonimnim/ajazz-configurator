@@ -6,4 +6,8 @@
     <file>workspace.qss</file>
     <file>en.json</file>
   </qresource>
+  <qresource prefix="/linux">
+    <file>80-ajazz-configurator-receiver-power.rules</file>
+    <file>receiver-power.sh</file>
+  </qresource>
 </RCC>

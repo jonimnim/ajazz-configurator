@@ -1,0 +1,2 @@
+# Managed by AjazzConfigurator. Keep the MK87 2.4 GHz receiver awake.
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0c45", ATTR{idProduct}=="fefe", ATTR{product}=="2.4G Dongle", TEST=="power/control", ATTR{power/control}="on"

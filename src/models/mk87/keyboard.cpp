@@ -1,4 +1,5 @@
 #include "models/mk87/keyboard.h"
+#include "models/mk87/layout.h"
 
 #include <QElapsedTimer>
 #include <algorithm>
@@ -107,16 +108,22 @@ QByteArray Keyboard::exchange(int command, int address, int size, const QByteArr
     return response;
 }
 
-DeviceState Keyboard::readState() {
-    DeviceState result;
-    result.info = exchange(0x10, 0, 48);
-    const int product = wordAt(result.info, 6);
-    require(wordAt(result.info, 4) == model_->vendorId &&
+QByteArray Keyboard::readDeviceInfo() {
+    auto info = exchange(0x10, 0, 48);
+    const int product = wordAt(info, 6);
+    require(wordAt(info, 4) == model_->vendorId &&
                 (product == model_->productId || (viaReceiver() && product == model_->receiverProductId)),
             "Устройство сообщило неподдерживаемый USB ID.");
     if (viaReceiver())
-        require(wordAt(result.info, 12) == 1 && wordAt(result.info, 14) == 18 && byteAt(result.info, 16) == 2,
+        require(wordAt(info, 12) == 1 && wordAt(info, 14) == 18 && byteAt(info, 16) == 2,
                 "Приёмник не подтвердил, что с ним сейчас связана MK87 в режиме 2,4 ГГц.");
+    updateReceiverBattery(info);
+    return info;
+}
+
+DeviceState Keyboard::readState() {
+    DeviceState result;
+    result.info = readDeviceInfo();
     macroCapacity_ = wordAt(result.info, 2);
     result.layers[0] = exchange(0x12, 0, MatrixSize);
     result.layers[1] = exchange(0x16, 0, MatrixSize);
@@ -126,16 +133,19 @@ DeviceState Keyboard::readState() {
     if (byteAt(result.lighting, 0) == 0 && keysAreLit(result.liveColors))
         result.lighting[0] = char(128);
     result.sleepMinutes = byteAt(exchange(0x11, 0, 56), 3);
+    return result;
+}
+
+void Keyboard::updateReceiverBattery(QByteArray& info) {
     if (viaReceiver()) {
-        const int deviceLevel = byteAt(result.info, 17);
+        const int deviceLevel = byteAt(info, 17);
         const int receiverLevel = receiverBattery();
         // Some receivers leave the battery byte in RGB565 replies at zero.
         if (receiverLevel > 0)
-            result.info[17] = char(receiverLevel);
+            info[17] = char(receiverLevel);
         else if (deviceLevel == 0 || deviceLevel > 100)
-            result.info[17] = char(0xFF);
+            info[17] = char(0xFF);
     }
-    return result;
 }
 
 int Keyboard::receiverBattery() {
@@ -207,7 +217,7 @@ QByteArray Keyboard::applyLighting(const QByteArray& edited) {
     const int reportedMode = byteAt(verified, 0);
     if (mode == 0)
         require(reportedMode == 0 && !keysAreLit(readLiveColors()), "Клавиши всё ещё светятся после выключения.");
-    else if (mode == 128)
+    else if (mode == 20 || mode == 21 || mode == 128)
         require(reportedMode == 0 || reportedMode == 20 || reportedMode == 21 || reportedMode == 128,
                 "Клавиатура не выбрала пользовательскую подсветку.");
     else
@@ -220,6 +230,23 @@ QByteArray Keyboard::applyLighting(const QByteArray& edited) {
         for (const int index : {1, 2, 3, 8})
             verified[index] = expected.at(index);
     return verified;
+}
+
+void Keyboard::startLightingFrames(const QByteArray& effect) {
+    require(!viaReceiver(), "Поток кадров подсветки доступен только по USB.");
+    auto stream = effect;
+    stream[0] = 20;
+    applyLighting(stream);
+}
+
+void Keyboard::sendLightingFrame(int red, int green, int blue) {
+    require(!viaReceiver(), "Поток кадров подсветки доступен только по USB.");
+    QByteArray frame;
+    for (const auto& row : keyRows())
+        for (const auto& key : row)
+            if (key.slot >= 0)
+                frame.append(keyEntry(key.slot, red, green, blue));
+    exchange(0x32, 0, int(frame.size()), frame);
 }
 
 QByteArray Keyboard::applyColors(const QByteArray& baseline, const QByteArray& edited) {

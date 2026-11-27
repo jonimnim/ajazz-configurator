@@ -79,6 +79,7 @@ public:
         if (command == 0x0F && byteAt(report, 3) == 0xFF) {
             registers_ = DemoTransport(channel_).registers_;
             liveMode_ = 1;
+            streamedFrame_.clear();
             return;
         }
         const int length = byteAt(report, 3);
@@ -90,8 +91,18 @@ public:
             registers_[command - 0x10].replace(offset, length, report.mid(start, length));
             if (command == 0x23) {
                 liveMode_ = byteAt(registers_[0x13], 0);
+                streamedFrame_.clear();
                 if (liveMode_ == 128)
                     registers_[0x13][0] = 0;
+            }
+        }
+        if (command == 0x32 && (liveMode_ == 20 || liveMode_ == 21)) {
+            if (streamedFrame_.isEmpty())
+                streamedFrame_ = QByteArray(512, '\0');
+            for (int index = start; index < start + length; index += 4) {
+                const int slot = byteAt(report, index);
+                if (slot < 128)
+                    streamedFrame_.replace(slot * 4, 4, report.mid(index, 4));
             }
         }
         reply_ = QByteArray(size - 1, '\0');
@@ -116,6 +127,8 @@ public:
 
 private:
     QByteArray liveFrame() const {
+        if (!streamedFrame_.isEmpty())
+            return streamedFrame_;
         const auto effect = registers_.value(0x13);
         const auto custom = registers_.value(0x14);
         const int brightness = byteAt(effect, 9);
@@ -136,6 +149,7 @@ private:
     QHash<int, QByteArray> registers_;
     int liveMode_ = 1;
     QByteArray reply_;
+    QByteArray streamedFrame_;
     int screenIndex_ = 0;
 };
 

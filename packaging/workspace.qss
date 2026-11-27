@@ -67,6 +67,8 @@ QSlider::handle:horizontal {
     width: 12px; height: 12px; margin: -5px 0;
     border: 1px solid #9fe8d8; border-radius: 7px; background-color: #8bf0d5;
 }
+QSlider::sub-page:horizontal:disabled { background-color: #374b4f; }
+QSlider::handle:horizontal:disabled { background-color: #627e80; border-color: #425556; }
 QCheckBox { spacing: 7px; }
 QCheckBox::indicator {
     width: 14px; height: 14px; background: #243236; border: 1px solid #627e80; border-radius: 4px;

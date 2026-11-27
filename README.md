@@ -10,10 +10,15 @@ AJAZZ also offers a [web configurator](https://ajazz.driveall.cn/) with similar 
 
 - **Keys and Fn layer** — remap keys to standard keys, shortcuts, mouse buttons, media controls, built-in MK87 actions, and macros. The application reads back a layer after writing it.
 - **RGB lighting** — built-in effects, per-key colors, brightness, speed, direction, and a color picker with HEX and RGB inputs. The keyboard diagram previews edits locally, including approximate animations. Click **Write lighting** to apply them. Turning lighting off preserves the saved color palette.
+- **Lighting schedule** — choose daytime and nighttime colors and their local times, then click **Write lighting**. Over USB the app sends temporary RGB frames for a gradual transition, including across midnight. The receiver applies the two chosen colors at their scheduled times and avoids repeatedly saving intermediate settings. The schedule runs in the tray. Manual changes take precedence until the next scheduled time or reconnection. Unsaved edits pause color changes.
+  Disabling the schedule with **Write lighting** restores the effect and per-key palette saved when the schedule was enabled. When you also write manual lighting edits, those edits take precedence.
 - **Macros** — edit up to 100 slots, record keyboard and mouse button events in the recording area, reorder events, and use recorded, fixed, or zero delays. Bind a macro to run once, repeat a set number of times, or loop until pressed again.
 - **TFT display** — preview and edit frames for the 240 × 135 display, import images and GIFs, apply filters, export PNG frames, upload animations, and sync the clock. Optional FFmpeg video import reads up to 139 frames at 10 fps. The media library lasts for the current session.
 - **Device settings** — view firmware information and battery level, set the sleep timer, or confirm a factory reset. The firmware check opens the AJAZZ web configurator.
 - **Profiles and desktop integration** — import and export model-specific JSON profiles for key layers and lighting, use Russian or English with dark, light, or system themes, and control the window from the tray. Launching the application again restores the existing window.
+- **Tray profiles** — use **Save to tray…** to name the current keyboard settings. Select a saved name under **Profiles** in the tray menu to write it to the connected keyboard. Applying a profile over the receiver keeps the current Fn mappings.
+- **Battery and autostart** — under **Device**, enable a low-battery notification with a configurable threshold (10% by default) and choose whether login opens the main window or starts the app minimized.
+- **Diagnostics** — the key tester counts presses, releases, automatic repeats and unusually quick repeats while its window has focus. The connection log records connection attempts and changes in device responsiveness and can be exported as a text file.
 
 ## Connect a keyboard
 
@@ -50,6 +55,12 @@ sudo udevadm control --reload-rules
 
 Unplug and reconnect the cable or receiver after installing the rule. If GNOME hides the tray icon, check whether the session supports AppIndicator or StatusNotifier icons.
 
+### Receiver disconnects after idle
+
+If the MK87 starts working again only after you unplug and reinsert its receiver, open **Device → Receiver power management on Linux** and click **Disable USB autosuspend**. Confirm the change in the system polkit dialog and reconnect the receiver. The panel reads the current USB policy from Linux. **Autosuspend disabled** means the receiver stays awake while the system is running.
+
+The application installs a persistent udev rule for the MK87 receiver (`0c45:fefe`). Use **Remove receiver power rule** and reconnect the receiver to undo the change. Any separately configured power policy can still affect the USB status shown in the panel. This setting is independent of the keyboard's own sleep timer.
+
 ## Build and run on Windows
 
 Install CMake and a Qt 5.15 or Qt 6 kit that matches your compiler, such as MSVC or MinGW-w64. Open a shell for that toolchain. If CMake cannot find Qt, set `CMAKE_PREFIX_PATH` to the Qt kit directory. Select a compatible CMake generator when using MinGW.
@@ -73,6 +84,19 @@ ctest --test-dir build --output-on-failure
 ```
 
 Demo mode works without a keyboard. The verification commands read from a real device without writing settings. CTest exercises the wired and receiver protocols using simulated devices, so it does not require hardware.
+
+## Roadmap
+
+### Priorities
+
+- **Automatic receiver reconnection** — reopen the connection after the keyboard wakes up or the 2.4 GHz receiver returns. Show whether the OS sees the receiver and whether the keyboard answers, then refresh settings after recovery.
+- **Backup before factory reset** — include macros and sleep settings alongside key mappings and lighting, so they can be restored together after a reset.
+
+### Further improvements
+
+- **Review pending changes** — show which key assignments, macros, and lighting settings will be written, with an option to discard individual edits.
+- **Searchable Fn reference** — list the keyboard's current Fn shortcuts and search by key or action.
+- **Tray status** — show battery level, connection type, and the last applied profile in the tray tooltip.
 
 ## Project layout and credits
 

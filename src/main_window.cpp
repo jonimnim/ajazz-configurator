@@ -1,9 +1,11 @@
 #include "main_window.h"
+#include "core/autostart.h"
 #include "models/mk87/layout.h"
 #include "models/mk87/lighting_preview.h"
 #include "models/mk87/actions.h"
 #include "models/mk87/display.h"
 #include "widgets/color_wheel.h"
+#include "widgets/key_tester.h"
 #include "widgets/macro_editor.h"
 #include "widgets/screen_editor.h"
 #include "widgets/preferences.h"
@@ -16,6 +18,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -24,15 +27,18 @@
 #include <QFormLayout>
 #include <QGridLayout>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProgressDialog>
 #include <QProcess>
 #include <QThread>
+#include <QTimeEdit>
 #include <QTimer>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -110,7 +116,8 @@ QStringList effectNames() {
 
 }
 
-MainWindow::MainWindow(bool demo) : demo_(demo) {
+MainWindow::MainWindow(bool demo, QSystemTrayIcon* tray, bool allowAuthorization) : demo_(demo), tray_(tray) {
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] { stopScheduledStream(); });
     setWindowTitle("AjazzConfigurator");
     resize(1320, 860);
     setMinimumSize(980, 710);
@@ -171,6 +178,7 @@ MainWindow::MainWindow(bool demo) : demo_(demo) {
     profileLayout->addWidget(label(ui("Профили"), "sectionTitle", profileActions_));
     profileLayout->addWidget(button(ui("Открыть профиль"), profileActions_, [this] { perform([this] { loadProfile(); }); }));
     profileLayout->addWidget(button(ui("Экспорт профиля"), profileActions_, [this] { perform([this] { saveProfile(); }); }));
+    profileLayout->addWidget(button(ui("Сохранить в трей…"), profileActions_, [this] { perform([this] { saveNamedProfile(); }); }));
     railLayout->addWidget(profileActions_);
     root->addWidget(rail);
 
@@ -198,8 +206,8 @@ MainWindow::MainWindow(bool demo) : demo_(demo) {
     contentLayout->addWidget(workspace_, 1);
 
     writeLightingButton_ = button(ui("Записать подсветку"), content, [this] {
-        if (lightingEdited_)
-            perform([this] { writeLighting(); });
+        perform([this] { writeLighting(); });
+        updateScheduledLighting();
     });
     writeLightingButton_->setObjectName("primary");
     writeLightingButton_->setEnabled(false);
@@ -209,7 +217,13 @@ MainWindow::MainWindow(bool demo) : demo_(demo) {
     status_->setWordWrap(true);
     contentLayout->addWidget(status_);
     root->addWidget(content, 1);
-    connectKeyboard();
+    connectKeyboard(allowAuthorization);
+    auto* deviceTimer = new QTimer(this);
+    connect(deviceTimer, &QTimer::timeout, this, [this] { pollDevice(); });
+    deviceTimer->start(60000);
+    auto* scheduleTimer = new QTimer(this);
+    connect(scheduleTimer, &QTimer::timeout, this, [this] { updateScheduledLighting(); });
+    scheduleTimer->start(2000);
     auto* lightingTimer = new QTimer(this);
     connect(lightingTimer, &QTimer::timeout, this, [this] { refreshLiveColors(); });
     lightingTimer->start(300);
@@ -251,6 +265,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         hide();
         return;
     }
+    stopScheduledStream();
     QWidget::closeEvent(event);
 }
 
@@ -539,6 +554,7 @@ QWidget* MainWindow::lightingPage() {
     };
     brightness_ = addSlider(ui("Яркость"), 6, true);
     speed_ = addSlider(ui("Скорость"), 3, false);
+    speed_->setEnabled(false);
     levelsLayout->addWidget(label(ui("Направление"), "muted", levelsPanel));
     direction_ = new QComboBox(levelsPanel);
     direction_->addItems({ui("Вправо"), ui("Влево"), ui("Вверх"), ui("Вниз")});
@@ -612,11 +628,80 @@ QWidget* MainWindow::lightingPage() {
     }));
     settings->addWidget(colorPanel, 3);
     layout->addLayout(settings);
+    layout->addWidget(lightingSchedulePanel(page));
     layout->addStretch();
     paintColor_ = QColor("#5fe0c3");
     effectColor_ = Qt::white;
     syncColorControls();
     return page;
+}
+
+QWidget* MainWindow::lightingSchedulePanel(QWidget* parent) {
+    QSettings settings;
+    settings.beginGroup(demo_ ? "demoLightingSchedule" : "lightingSchedule");
+    lightingSchedule_.enabled = settings.value("enabled", false).toBool();
+    const auto readTime = [&settings](const char* key, const QTime& fallback) {
+        const auto value = settings.value(key).toTime();
+        return value.isValid() ? value : fallback;
+    };
+    const auto readColor = [&settings](const char* key, const QColor& fallback) {
+        const QColor value(settings.value(key).toString());
+        return value.isValid() ? value : fallback;
+    };
+    lightingSchedule_.dayStart = readTime("dayStart", lightingSchedule_.dayStart);
+    lightingSchedule_.nightStart = readTime("nightStart", lightingSchedule_.nightStart);
+    lightingSchedule_.dayColor = readColor("dayColor", lightingSchedule_.dayColor);
+    lightingSchedule_.nightColor = readColor("nightColor", lightingSchedule_.nightColor);
+    lightingSchedule_.enabled = lightingSchedule_.enabled && lightingSchedule_.dayStart != lightingSchedule_.nightStart;
+    draftLightingSchedule_ = lightingSchedule_;
+
+    QVBoxLayout* layout;
+    auto* widget = panel(parent, layout);
+    layout->addWidget(label(ui("Подсветка по времени суток"), "sectionTitle", widget));
+    auto* enabled = new QCheckBox(ui("Менять цвет по расписанию"), widget);
+    enabled->setChecked(lightingSchedule_.enabled);
+    connect(enabled, &QCheckBox::toggled, this, [this](bool checked) {
+        draftLightingSchedule_.enabled = checked;
+        updateLightingWriteButton();
+    });
+    layout->addWidget(enabled);
+
+    auto* form = new QFormLayout;
+    const auto addPeriod = [this, widget, form](const QString& name, QTime& start, QColor& color) {
+        auto* row = new QHBoxLayout;
+        auto* time = new QTimeEdit(start, widget);
+        time->setDisplayFormat("HH:mm");
+        time->setAccessibleName(name);
+        connect(time, &QTimeEdit::timeChanged, this, [this, &start](const QTime& value) {
+            start = value;
+            updateLightingWriteButton();
+        });
+        auto* swatch = new QPushButton(color.name().toUpper(), widget);
+        swatch->setAccessibleName(ui("Выбрать цвет для периода «%1»").arg(name));
+        showColor(swatch, color);
+        connect(swatch, &QPushButton::clicked, this, [this, swatch, &color] {
+            const auto selected = QColorDialog::getColor(color, this);
+            if (selected.isValid()) {
+                color = selected;
+                swatch->setText(color.name().toUpper());
+                showColor(swatch, color);
+                updateLightingWriteButton();
+            }
+        });
+        row->addWidget(time);
+        row->addWidget(swatch);
+        row->addStretch();
+        form->addRow(name, row);
+    };
+    addPeriod(ui("День"), draftLightingSchedule_.dayStart, draftLightingSchedule_.dayColor);
+    addPeriod(ui("Ночь"), draftLightingSchedule_.nightStart, draftLightingSchedule_.nightColor);
+    layout->addLayout(form);
+
+    auto* hint = new QLabel(ui("Переход по USB плавный. Через приёмник цвет меняется только в заданное время. Расписание работает по местному времени, пока приложение запущено."), widget);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+
+    return widget;
 }
 
 void MainWindow::selectLightingEffect(int mode) {
@@ -625,11 +710,13 @@ void MainWindow::selectLightingEffect(int mode) {
         effect = effects_->button(0);
     effect->setChecked(true);
     previewClock_.restart();
-    const bool custom = effects_->checkedId() == 128;
+    const int selected = effects_->checkedId();
+    const bool custom = selected == 128;
     if (!loadingLighting_ && mode != 0 && brightness_->value() == 1
         && byteAt(baseline_.lighting, 0) == 0)
         brightness_->setValue(lastLitBrightness_);
     singleColor_->setEnabled(!custom);
+    speed_->setEnabled(selected >= 2 && selected <= 19);
     syncColorControls();
     markLightingEdited();
 }
@@ -650,12 +737,21 @@ void MainWindow::markLightingEdited() {
         || byteAt(draft, 9) != (savedMode == 0 ? 1 : clampLevel(byteAt(saved, 9)))
         || byteAt(draft, 10) != clampLevel(byteAt(saved, 10))
         || byteAt(draft, 11) != (byteAt(saved, 11) <= 3 ? byteAt(saved, 11) : 0);
-    writeLightingButton_->setEnabled(lightingEdited_);
+    updateLightingWriteButton();
     updateColors();
 }
 
+void MainWindow::updateLightingWriteButton() {
+    writeLightingButton_->setEnabled(keyboard_ && (lightingEdited_ || draftLightingSchedule_ != lightingSchedule_));
+}
+
+bool MainWindow::showsSolidLighting() const {
+    return effects_->checkedId() == 1 && singleColor_->isChecked();
+}
+
 void MainWindow::refreshLiveColors() {
-    if (!keyboard_ || keyboard_->viaReceiver() || edited_.liveColors.isEmpty() || lightingEdited_ || !isEnabled() || !isVisible() || workspace_->currentIndex() != 1)
+    if (!keyboard_ || keyboard_->viaReceiver() || scheduledStreamActive_ || edited_.liveColors.isEmpty() || showsSolidLighting()
+        || lightingEdited_ || !isEnabled() || !isVisible() || workspace_->currentIndex() != 1)
         return;
     try {
         const auto frame = keyboard_->readLiveColors();
@@ -716,18 +812,174 @@ QByteArray MainWindow::lightingControls() const {
 }
 
 void MainWindow::writeLighting() {
-    const auto values = lightingControls();
-    if (edited_.colors != baseline_.colors) {
-        baseline_.colors = keyboard_->applyColors(baseline_.colors, edited_.colors);
-        edited_.colors = baseline_.colors;
+    const bool scheduleEdited = draftLightingSchedule_ != lightingSchedule_;
+    const bool enablingSchedule = !lightingSchedule_.enabled && draftLightingSchedule_.enabled;
+    const bool disablingSchedule = lightingSchedule_.enabled && !draftLightingSchedule_.enabled;
+    if (scheduleEdited && draftLightingSchedule_.enabled
+        && draftLightingSchedule_.dayStart == draftLightingSchedule_.nightStart) {
+        status_->setText(ui("Укажите разное время начала дня и ночи."));
+        return;
     }
+
+    const bool manualEdit = lightingEdited_;
+    if (manualEdit) {
+        if (edited_.colors != baseline_.colors) {
+            baseline_.colors = keyboard_->applyColors(baseline_.colors, edited_.colors);
+            edited_.colors = baseline_.colors;
+        }
+        applyDeviceLighting(lightingControls());
+        receiverLightingPeriod_.reset();
+        scheduleRetryClock_.invalidate();
+        if (lightingSchedule_.enabled)
+            manualLightingPeriod_ = lightingSchedule_.periodAt(QDateTime::currentDateTime());
+    }
+
+    auto message = manualEdit ? ui("Настройки подсветки записаны.") : ui("Расписание подсветки сохранено.");
+    if (scheduleEdited) {
+        QSettings saved;
+        saved.beginGroup(demo_ ? "demoLightingSchedule" : "lightingSchedule");
+        if (enablingSchedule) {
+            // Read the current device in case its lighting changed via the keyboard.
+            const auto original = manualEdit ? baseline_ : keyboard_->readState();
+            saved.setValue("previousEffect", original.lighting);
+            saved.setValue("previousColors", original.colors);
+        }
+        if (disablingSchedule && !manualEdit) {
+            auto effect = saved.value("previousEffect").toByteArray();
+            const auto colors = saved.value("previousColors").toByteArray();
+            if (effect.size() == 16 && colors.size() == 512) {
+                const auto current = keyboard_->readState();
+                baseline_.colors = current.colors == colors ? colors : keyboard_->applyColors(current.colors, colors);
+                edited_.colors = baseline_.colors;
+                const int mode = byteAt(effect, 0);
+                if (mode == 20 || mode == 21)
+                    effect[0] = char(128);
+                effect[9] = char(std::clamp(byteAt(effect, 9), 1, 6));
+                effect[10] = char(std::clamp(byteAt(effect, 10), 1, 6));
+                applyDeviceLighting(effect);
+                message = ui("Расписание отключено. Прежняя подсветка восстановлена.");
+            } else {
+                message = ui("Расписание отключено. Снимок прежней подсветки отсутствует.");
+            }
+        }
+        if (disablingSchedule) {
+            saved.remove("previousEffect");
+            saved.remove("previousColors");
+        }
+        saved.setValue("enabled", draftLightingSchedule_.enabled);
+        saved.setValue("dayStart", draftLightingSchedule_.dayStart);
+        saved.setValue("nightStart", draftLightingSchedule_.nightStart);
+        saved.setValue("dayColor", draftLightingSchedule_.dayColor.name());
+        saved.setValue("nightColor", draftLightingSchedule_.nightColor.name());
+        saved.sync();
+        if (saved.status() != QSettings::NoError) {
+            status_->setText(ui("Не удалось сохранить расписание подсветки."));
+            return;
+        }
+        lightingSchedule_ = draftLightingSchedule_;
+        manualLightingPeriod_.reset();
+        receiverLightingPeriod_.reset();
+        scheduleRetryClock_.invalidate();
+        scheduledStreamStartFailed_ = false;
+        if (manualEdit && lightingSchedule_.enabled)
+            manualLightingPeriod_ = lightingSchedule_.periodAt(QDateTime::currentDateTime());
+        updateLightingWriteButton();
+    }
+    status_->setText(message);
+}
+
+void MainWindow::applyDeviceLighting(const QByteArray& values) {
     baseline_.lighting = keyboard_->applyLighting(values);
+    if (scheduledStreamActive_)
+        QSettings().remove(demo_ ? "demoStreamRestoreEffect" : "streamRestoreEffect");
+    scheduledStreamActive_ = false;
     edited_.lighting = baseline_.lighting;
     edited_.liveColors.clear();
     loadLightingControls();
-    edited_.liveColors = keyboard_->readLiveColors();
+    if (!showsSolidLighting()) {
+        try {
+            edited_.liveColors = keyboard_->readLiveColors();
+        } catch (const std::exception&) {
+            // The saved settings can still be previewed without a live frame.
+        }
+    }
     updateColors();
-    status_->setText(ui("Настройки подсветки записаны."));
+}
+
+void MainWindow::updateScheduledLighting() {
+    if (!lightingSchedule_.enabled || !keyboard_ || !deviceResponding_ || !isEnabled() || QApplication::activeModalWidget())
+        return;
+    const bool pending = lightingEdited_ || draftLightingSchedule_ != lightingSchedule_;
+    if (pending && (!scheduledStreamActive_ || !scheduledStreamColor_.isValid()))
+        return;
+    const auto now = QDateTime::currentDateTime();
+    const auto period = lightingSchedule_.periodAt(now);
+    if (manualLightingPeriod_ == period || (scheduleRetryClock_.isValid() && !scheduleRetryClock_.hasExpired(60000)))
+        return;
+
+    auto values = baseline_.lighting;
+    if (byteAt(values, 9) <= 1 || byteAt(values, 9) > 6)
+        values[9] = char(lastLitBrightness_);
+    values[10] = char(std::clamp(byteAt(values, 10), 1, 6));
+    try {
+        if (keyboard_->viaReceiver()) {
+            if (receiverLightingPeriod_ == period)
+                return;
+            const auto color = period.second ? lightingSchedule_.dayColor : lightingSchedule_.nightColor;
+            values[0] = 1;
+            values[1] = char(color.red());
+            values[2] = char(color.green());
+            values[3] = char(color.blue());
+            values[8] = 0;
+            if (values != baseline_.lighting)
+                applyDeviceLighting(values);
+            receiverLightingPeriod_ = period;
+            status_->setText(ui("Цвет по расписанию применён: %1.").arg(color.name().toUpper()));
+        } else {
+            if (scheduledStreamStartFailed_)
+                return;
+            const auto color = pending ? scheduledStreamColor_ : lightingSchedule_.colorAt(now);
+            const auto scale = byteAt(values, 9) - 1;
+            const bool starting = !scheduledStreamActive_;
+            if (starting) {
+                QSettings settings;
+                settings.setValue(demo_ ? "demoStreamRestoreEffect" : "streamRestoreEffect", baseline_.lighting);
+                settings.sync();
+                if (settings.status() != QSettings::NoError)
+                    throw std::runtime_error("Не удалось сохранить эффект перед запуском USB-подсветки.");
+                // An uncertain mode write must be recovered on reconnect instead of repeated by the timer.
+                scheduledStreamStartFailed_ = true;
+                keyboard_->startLightingFrames(values);
+                scheduledStreamStartFailed_ = false;
+                scheduledStreamActive_ = true;
+            }
+            // The MK87 stops showing streamed frames after about five seconds without input.
+            keyboard_->sendLightingFrame(color.red() * scale / 5, color.green() * scale / 5, color.blue() * scale / 5);
+            if (starting || color != scheduledStreamColor_) {
+                scheduledStreamColor_ = color;
+                updateColors();
+            }
+            if (starting)
+                status_->setText(ui("Плавная подсветка по USB включена."));
+        }
+    } catch (const std::exception& error) {
+        scheduleRetryClock_.start();
+        status_->setText(ui("Не удалось применить расписание подсветки. %1").arg(ui(error.what())));
+    }
+}
+
+void MainWindow::stopScheduledStream() {
+    if (!scheduledStreamActive_)
+        return;
+    auto effect = baseline_.lighting;
+    effect[9] = char(std::clamp(byteAt(effect, 9), 1, 6));
+    effect[10] = char(std::clamp(byteAt(effect, 10), 1, 6));
+    try {
+        applyDeviceLighting(effect);
+    } catch (const std::exception& error) {
+        logConnection(ui("Не удалось восстановить эффект после остановки USB-подсветки. %1").arg(ui(error.what())));
+    }
+    scheduledStreamActive_ = false;
 }
 
 void MainWindow::loadLightingControls() {
@@ -749,7 +1001,8 @@ void MainWindow::updateColors() {
         return;
 
     const int mode = effects_->checkedId();
-    const bool live = !lightingEdited_ && edited_.liveColors.size() == 512;
+    const bool stream = scheduledStreamActive_ && scheduledStreamColor_.isValid() && !lightingEdited_;
+    const bool live = !stream && !lightingEdited_ && !showsSolidLighting() && edited_.liveColors.size() == 512;
     const auto draft = live ? QByteArray{} : lightingControls();
     const auto elapsed = previewClock_.isValid() ? previewClock_.elapsed() : 0;
     if (lightingEdited_ && mode == 128)
@@ -758,14 +1011,22 @@ void MainWindow::updateColors() {
         previewNote_->setText(ui("Предпросмотр анимации. Изменения ещё не записаны."));
     else if (lightingEdited_)
         previewNote_->setText(ui("Изменения ещё не записаны."));
+    else if (stream)
+        previewNote_->setText(ui("Плавная подсветка по USB"));
     else if (live && !demo_)
         previewNote_->setText(keyboard_ && keyboard_->viaReceiver() ? ui("Снимок цветов с клавиатуры по 2,4 ГГц")
                                                                   : ui("Фактические цвета с клавиатуры"));
     else
         previewNote_->setText(ui("Предпросмотр"));
+    const int level = std::clamp(byteAt(baseline_.lighting, 9), 1, 6);
+    const int scale = level == 1 ? lastLitBrightness_ - 1 : level - 1;
+    const auto streamColor = stream ? QColor(scheduledStreamColor_.red() * scale / 5,
+                                             scheduledStreamColor_.green() * scale / 5,
+                                             scheduledStreamColor_.blue() * scale / 5) : QColor{};
     for (auto it = ledKeys_.cbegin(); it != ledKeys_.cend(); ++it) {
-        const QColor color = live ? colorAt(edited_.liveColors, it.key() * 4 + 1)
-                                  : previewKeyColor(it.key(), draft, edited_.colors, elapsed);
+        const QColor color = stream ? streamColor
+            : live ? colorAt(edited_.liveColors, it.key() * 4 + 1)
+                   : previewKeyColor(it.key(), draft, edited_.colors, elapsed);
         const int weight = 24;
         auto tint = [weight](int base, int channel) {
             return (base * (100 - weight) + channel * weight) / 100;
@@ -868,8 +1129,59 @@ QWidget* MainWindow::devicePage() {
         status_->setText(ui("Перезапустите приложение, чтобы применить язык."));
     });
     preferences->addRow(ui("Язык"), language);
+    auto* startup = new QCheckBox(ui("Запускать при входе в систему"), interfacePanel);
+    startup->setChecked(!demo_ && autostartEnabled());
+    startup->setEnabled(!demo_);
+    auto* startupMode = new QComboBox(interfacePanel);
+    startupMode->addItems({ui("Открыть окно"), ui("Запустить свёрнутым")});
+    startupMode->setCurrentIndex(QSettings().value("interface/startMinimized", false).toBool() ? 1 : 0);
+    startupMode->setEnabled(startup->isChecked());
+    connect(startup, &QCheckBox::toggled, this, [this, startup, startupMode](bool enabled) {
+        if (!setAutostartEnabled(enabled)) {
+            const QSignalBlocker blocker(startup);
+            startup->setChecked(autostartEnabled());
+            status_->setText(ui("Не удалось изменить системный автозапуск."));
+        }
+        startupMode->setEnabled(startup->isChecked());
+    });
+    connect(startupMode, qOverload<int>(&QComboBox::currentIndexChanged), this, [](int index) {
+        QSettings().setValue("interface/startMinimized", index == 1);
+    });
+    preferences->addRow(startup);
+    preferences->addRow(ui("При автозапуске"), startupMode);
     interfaceLayout->addLayout(preferences);
     layout->addWidget(interfacePanel);
+
+    QVBoxLayout* batteryLayout;
+    auto* batteryPanel = panel(page, batteryLayout);
+    batteryLayout->addWidget(label(ui("Уведомления о заряде"), "sectionTitle", batteryPanel));
+    const auto batteryGroup = demo_ ? "demoBattery/" : "battery/";
+    batteryNotifications_ = QSettings().value(QString(batteryGroup) + "notifyLow", false).toBool();
+    batteryThreshold_ = std::clamp(QSettings().value(QString(batteryGroup) + "threshold", 10).toInt(), 1, 100);
+    auto* notifyLow = new QCheckBox(ui("Сообщать о низком заряде"), batteryPanel);
+    notifyLow->setChecked(batteryNotifications_);
+    auto* threshold = new QSpinBox(batteryPanel);
+    threshold->setRange(1, 100);
+    threshold->setSuffix("%");
+    threshold->setValue(batteryThreshold_);
+    threshold->setEnabled(batteryNotifications_);
+    connect(notifyLow, &QCheckBox::toggled, this, [this, threshold, batteryGroup](bool enabled) {
+        batteryNotifications_ = enabled;
+        batteryWarned_ = false;
+        threshold->setEnabled(enabled);
+        QSettings().setValue(QString(batteryGroup) + "notifyLow", enabled);
+        updateDeviceInfo();
+    });
+    connect(threshold, qOverload<int>(&QSpinBox::valueChanged), this, [this, batteryGroup](int value) {
+        batteryThreshold_ = value;
+        QSettings().setValue(QString(batteryGroup) + "threshold", value);
+        updateDeviceInfo();
+    });
+    auto* batterySettings = new QFormLayout;
+    batterySettings->addRow(notifyLow);
+    batterySettings->addRow(ui("Порог уведомления"), threshold);
+    batteryLayout->addLayout(batterySettings);
+    layout->addWidget(batteryPanel);
 
     QVBoxLayout* deviceLayout;
     deviceControls_ = panel(page, deviceLayout);
@@ -909,6 +1221,11 @@ QWidget* MainWindow::devicePage() {
     deviceLayout->addWidget(resetButton_, 0, Qt::AlignLeft);
     layout->addWidget(deviceControls_);
 
+#ifdef Q_OS_LINUX
+    if (!demo_)
+        layout->addWidget(receiverPowerPanel(page));
+#endif
+
     QVBoxLayout* firmwareLayout;
     auto* firmware = panel(page, firmwareLayout);
     firmwareLayout->addWidget(label(ui("Обновления прошивки"), "sectionTitle", firmware));
@@ -916,9 +1233,132 @@ QWidget* MainWindow::devicePage() {
         QDesktopServices::openUrl(QUrl("https://ajazz.driveall.cn/settings"));
     }), 0, Qt::AlignLeft);
     layout->addWidget(firmware);
+
+    QVBoxLayout* diagnosticsLayout;
+    auto* diagnostics = panel(page, diagnosticsLayout);
+    diagnosticsLayout->addWidget(label(ui("Диагностика"), "sectionTitle", diagnostics));
+    connectionHistory_ = QSettings().value(demo_ ? "demoConnectionHistory" : "connectionHistory").toStringList();
+    connectionHistory_ = connectionHistory_.mid(std::max(0, int(connectionHistory_.size()) - 200));
+    connectionLog_ = new QPlainTextEdit(connectionHistory_.join('\n'), diagnostics);
+    connectionLog_->setReadOnly(true);
+    connectionLog_->setMaximumBlockCount(200);
+    connectionLog_->setAccessibleName(ui("Журнал подключений"));
+    connectionLog_->setPlaceholderText(ui("Журнал подключений"));
+    connectionLog_->setMinimumHeight(140);
+    diagnosticsLayout->addWidget(connectionLog_);
+    auto* diagnosticButtons = new QHBoxLayout;
+    diagnosticButtons->addWidget(button(ui("Экспорт журнала…"), diagnostics, [this] { exportConnectionLog(); }));
+    diagnosticButtons->addWidget(button(ui("Тест клавиш"), diagnostics, [this] { showKeyTester(this); }));
+    diagnosticButtons->addStretch();
+    diagnosticsLayout->addLayout(diagnosticButtons);
+    layout->addWidget(diagnostics);
     layout->addStretch();
     return page;
 }
+
+#ifdef Q_OS_LINUX
+QWidget* MainWindow::receiverPowerPanel(QWidget* parent) {
+    static const QString ruleName = QStringLiteral("80-ajazz-configurator-receiver-power.rules");
+    static const QString rulePath = QStringLiteral("/etc/udev/rules.d/") + ruleName;
+    static const QString pkexec = QStringLiteral("/usr/bin/pkexec");
+    const auto read = [](const QString& path) {
+        QFile file(path);
+        return file.open(QIODevice::ReadOnly) ? file.read(4096) : QByteArray{};
+    };
+    const auto rule = read(QStringLiteral(":/linux/") + ruleName);
+    const auto script = read(QStringLiteral(":/linux/receiver-power.sh"));
+
+    QVBoxLayout* layout;
+    auto* widget = panel(parent, layout);
+    layout->addWidget(label(ui("Энергосбережение приёмника в Linux"), "sectionTitle", widget));
+    auto* hint = new QLabel(ui("Если MK87 теряет связь после простоя, запретите Linux автоматически усыплять USB-приёмник 2,4 ГГц. После изменения переподключите приёмник."), widget);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    auto* state = new QLabel(widget);
+    state->setWordWrap(true);
+    layout->addWidget(state);
+    auto* toggle = new QPushButton(widget);
+    layout->addWidget(toggle, 0, Qt::AlignLeft);
+
+    const auto refresh = [=] {
+        const QFileInfo file(rulePath);
+        const bool present = file.exists() || file.isSymLink();
+        const bool managed = !rule.isEmpty() && !file.isSymLink() && file.isFile() && read(rulePath) == rule;
+        if (present && !managed) {
+            state->setText(ui("Файл правила уже существует и отличается от правила приложения."));
+        } else {
+            const QDir usb(QStringLiteral("/sys/bus/usb/devices"));
+            QStringList powerModes;
+            for (const auto& device : usb.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                const auto path = usb.filePath(device) + QLatin1Char('/');
+                if (read(path + "idVendor").trimmed() != "0c45" || read(path + "idProduct").trimmed() != "fefe"
+                    || read(path + "product").trimmed() != "2.4G Dongle")
+                    continue;
+                const auto power = read(path + "power/control").trimmed();
+                if (power == "on")
+                    powerModes.append(ui("автопереход в сон запрещён"));
+                else if (power == "auto")
+                    powerModes.append(ui("автопереход в сон разрешён"));
+                else
+                    powerModes.append(ui("режим неизвестен"));
+            }
+            state->setText(powerModes.isEmpty() ? ui("Приёмник MK87 не подключён.")
+                                               : ui("Текущий режим USB: %1.").arg(powerModes.join(", ")));
+        }
+        toggle->setText(managed ? ui("Удалить правило энергосбережения") : ui("Отключить автосон USB"));
+        toggle->setEnabled((!present || managed) && !rule.isEmpty() && !script.isEmpty());
+        return managed;
+    };
+    refresh();
+    auto* timer = new QTimer(widget);
+    connect(timer, &QTimer::timeout, widget, [widget, refresh] {
+        if (widget->isVisible())
+            refresh();
+    });
+    timer->start(1500);
+
+    connect(toggle, &QPushButton::clicked, this, [=] {
+        const bool remove = refresh();
+        if (!toggle->isEnabled() || authorization_)
+            return;
+        if (!QFileInfo(pkexec).isExecutable()) {
+            status_->setText(ui("Для изменения правила udev нужен polkit (pkexec)."));
+            return;
+        }
+
+        auto* process = new QProcess(this);
+        authorization_ = process;
+        setEnabled(false);
+        status_->setText(ui("Подтвердите изменение правила udev в системном диалоге."));
+        const auto finish = [=](const QString& message) {
+            authorization_ = nullptr;
+            process->deleteLater();
+            setEnabled(true);
+            refresh();
+            status_->setText(message);
+        };
+        const auto failed = ui("Не удалось изменить правило udev. Проверьте polkit и службу udev.");
+        connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+                [=](int code, QProcess::ExitStatus exit) {
+            if (exit == QProcess::NormalExit && code == 0) {
+                finish(remove ? ui("Правило удалено. Переподключите приёмник, чтобы проверить режим USB.")
+                              : ui("Правило установлено. Переподключите приёмник, чтобы применить его."));
+            } else if (exit == QProcess::NormalExit && code == 126) {
+                finish(ui("Изменение правила udev отменено."));
+            } else {
+                finish(failed);
+            }
+        });
+        connect(process, &QProcess::errorOccurred, this, [=](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+                finish(failed);
+        });
+        process->start(pkexec, {"--disable-internal-agent", "/bin/sh", "-c", QString::fromUtf8(script),
+                                "ajazz-receiver-power", remove ? "disable" : "enable", QString::fromUtf8(rule)});
+    });
+    return widget;
+}
+#endif
 
 QWidget* MainWindow::screenPage() {
     auto* page = new QWidget(this);
@@ -1001,6 +1441,11 @@ void MainWindow::uploadDisplay(bool allowAuthorization) {
 }
 
 void MainWindow::connectKeyboard(bool allowAuthorization) {
+    stopScheduledStream();
+    manualLightingPeriod_.reset();
+    receiverLightingPeriod_.reset();
+    scheduleRetryClock_.invalidate();
+    scheduledStreamStartFailed_ = false;
     lightingEdited_ = false;
     writeLightingButton_->setEnabled(false);
     for (int page = 0; page < workspace_->count() - 1; ++page)
@@ -1008,6 +1453,7 @@ void MainWindow::connectKeyboard(bool allowAuthorization) {
     deviceControls_->setEnabled(false);
     profileActions_->setEnabled(false);
     keyboard_.reset();
+    deviceResponding_ = false;
     deviceName_->setText(ui("Клавиатура не выбрана"));
     connection_->setText(ui("USB не подключён"));
     perform([this, allowAuthorization] {
@@ -1041,13 +1487,24 @@ void MainWindow::connectKeyboard(bool allowAuthorization) {
                 }
             }
         } catch (const HidPermissionRequired& permission) {
+            logConnection(ui("Для подключения требуется доступ к USB-интерфейсу."));
             if (!allowAuthorization)
                 throw;
             requestHidAccess(permission, [this] { connectKeyboard(false); });
             return;
+        } catch (const std::exception& error) {
+            logConnection(ui("Ошибка подключения. %1").arg(ui(error.what())));
+            throw;
         }
         edited_ = baseline_;
         keyboard_ = std::move(keyboard);
+        const auto interrupted = QSettings().value(demo_ ? "demoStreamRestoreEffect" : "streamRestoreEffect").toByteArray();
+        if (interrupted.size() == 16) {
+            baseline_.lighting = interrupted;
+            scheduledStreamActive_ = true;
+            stopScheduledStream();
+            edited_.lighting = baseline_.lighting;
+        }
         updateKeys();
         loadLightingControls();
         updateColors();
@@ -1062,23 +1519,84 @@ void MainWindow::connectKeyboard(bool allowAuthorization) {
         uploadDisplayButton_->setEnabled(!radio);
         resetButton_->setEnabled(!radio);
         resetButton_->setToolTip(radio ? ui("Для заводского сброса подключите клавиатуру кабелем.") : QString{});
-        deviceInfo_->setText(QString(ui("%1 · %2\nПрошивка %3 · Заряд %4%5"))
-            .arg(QString::fromLatin1(keyboard_->model().name), keyboard_->model().usbId(keyboard_->channel()))
-            .arg(QString("%1.%2").arg(byteAt(info, 9), 0, 16).arg(byteAt(info, 8), 2, 16, QLatin1Char('0')))
-            .arg(byteAt(info, 17) <= 100 ? QString("%1%").arg(byteAt(info, 17)) : ui("неизвестен"))
-            .arg(byteAt(info, 18) == 1 ? ui(" · Заряжается") : ""));
         deviceName_->setText(QString::fromLatin1(keyboard_->model().name));
-        const int battery = byteAt(info, 17);
-        const auto connectionName = radio ? ui("Приёмник 2,4 ГГц") : ui("USB-кабель");
-        connection_->setText(demo_ ? ui("Демонстрационный режим") + " · " + connectionName
-                                   : (battery <= 100 ? connectionName + " · " + QString(ui("Заряд %1%")).arg(battery)
-                                                     : connectionName));
+        deviceResponding_ = true;
+        logConnection(ui("Подключено через %1 (%2).").arg(radio ? ui("Приёмник 2,4 ГГц") : ui("USB-кабель"),
+                                                         keyboard_->model().usbId(keyboard_->channel())));
         status_->setText(demo_ ? ui("Изменения действуют в демонстрационном режиме.") : ui("Настройки клавиатуры прочитаны."));
         for (int page = 0; page < workspace_->count() - 1; ++page)
             workspace_->widget(page)->setEnabled(true);
         deviceControls_->setEnabled(true);
         profileActions_->setEnabled(true);
     });
+    updateDeviceInfo();
+    updateScheduledLighting();
+}
+
+void MainWindow::updateDeviceInfo() {
+    if (!keyboard_ || !deviceResponding_)
+        return;
+    const auto& info = baseline_.info;
+    const int level = byteAt(info, 17);
+    const bool charging = byteAt(info, 18) == 1;
+    const auto channel = keyboard_->viaReceiver() ? ui("Приёмник 2,4 ГГц") : ui("USB-кабель");
+    const auto battery = level <= 100 ? ui("Заряд %1%").arg(level) : QString{};
+    connection_->setText(demo_ ? ui("Демонстрационный режим") + " · " + channel
+                               : (battery.isEmpty() ? channel : channel + " · " + battery));
+    deviceInfo_->setText(ui("%1 · %2\nПрошивка %3 · Заряд %4%5")
+        .arg(QString::fromLatin1(keyboard_->model().name), keyboard_->model().usbId(keyboard_->channel()))
+        .arg(QString("%1.%2").arg(byteAt(info, 9), 0, 16).arg(byteAt(info, 8), 2, 16, QLatin1Char('0')))
+        .arg(level <= 100 ? QString("%1%").arg(level) : ui("неизвестен"))
+        .arg(charging ? ui(" · Заряжается") : QString{}));
+
+    if (!batteryNotifications_ || charging || (level <= 100 && level >= batteryThreshold_))
+        batteryWarned_ = false;
+    else if (!batteryWarned_ && level < batteryThreshold_) {
+        batteryWarned_ = true;
+        const auto message = ui("Заряд клавиатуры опустился до %1%.").arg(level);
+        status_->setText(message);
+        if (tray_ && QSystemTrayIcon::supportsMessages())
+            tray_->showMessage(ui("Низкий заряд клавиатуры"), message, QSystemTrayIcon::Warning);
+    }
+}
+
+void MainWindow::pollDevice() {
+    if (!keyboard_ || !isEnabled() || QApplication::activeModalWidget())
+        return;
+    try {
+        baseline_.info = keyboard_->readDeviceInfo();
+        if (!deviceResponding_)
+            logConnection(ui("Клавиатура снова отвечает."));
+        deviceResponding_ = true;
+        updateDeviceInfo();
+    } catch (const std::exception& error) {
+        if (deviceResponding_)
+            logConnection(ui("Клавиатура перестала отвечать. %1").arg(ui(error.what())));
+        deviceResponding_ = false;
+        connection_->setText(ui("Клавиатура не отвечает"));
+        deviceInfo_->setText(ui("Клавиатура не отвечает"));
+    }
+}
+
+void MainWindow::logConnection(const QString& event) {
+    auto line = event;
+    line.replace('\n', " / ").replace('\r', ' ');
+    connectionHistory_.append(QDateTime::currentDateTime().toString(Qt::ISODate) + "  " + line);
+    while (connectionHistory_.size() > 200)
+        connectionHistory_.removeFirst();
+    connectionLog_->appendPlainText(connectionHistory_.constLast());
+    QSettings().setValue(demo_ ? "demoConnectionHistory" : "connectionHistory", connectionHistory_);
+}
+
+void MainWindow::exportConnectionLog() {
+    const auto path = QFileDialog::getSaveFileName(this, ui("Экспорт журнала подключений"), "ajazz-connections.txt",
+                                                  ui("Текстовые файлы (*.txt)"));
+    if (path.isEmpty())
+        return;
+    QSaveFile file(path);
+    const auto data = connectionHistory_.join('\n').toUtf8() + '\n';
+    const bool saved = file.open(QIODevice::WriteOnly) && file.write(data) == data.size() && file.commit();
+    status_->setText(saved ? ui("Журнал подключений экспортирован.") : ui("Не удалось экспортировать журнал."));
 }
 
 void MainWindow::requestHidAccess(const HidPermissionRequired& permission, const std::function<void()>& retry) {
@@ -1133,21 +1651,25 @@ void MainWindow::saveProfile() {
                                                   ui("Профили MK87 (*.json)"));
     if (path.isEmpty())
         return;
+    QSaveFile file(path);
+    const auto json = QJsonDocument(captureProfile()).toJson();
+    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit())
+        throw std::runtime_error("Не удалось сохранить профиль.");
+    status_->setText(ui("Профиль экспортирован."));
+}
+
+QJsonObject MainWindow::captureProfile() {
     const auto state = keyboard_->readState();
-    const QJsonObject profile{
+    const auto& effect = scheduledStreamActive_ ? baseline_.lighting : state.lighting;
+    return {
         {"format", "ajazz-configurator"},
         {"version", 1},
         {"model", QString::fromLatin1(keyboard_->model().id)},
         {"base", QString::fromLatin1(state.layers[0].toHex())},
         {"fn", QString::fromLatin1(state.layers[1].toHex())},
-        {"lighting", QString::fromLatin1(state.lighting.toHex())},
+        {"lighting", QString::fromLatin1(effect.toHex())},
         {"colors", QString::fromLatin1(state.colors.toHex())}
     };
-    QSaveFile file(path);
-    const auto json = QJsonDocument(profile).toJson();
-    if (!file.open(QIODevice::WriteOnly) || file.write(json) != json.size() || !file.commit())
-        throw std::runtime_error("Не удалось сохранить профиль.");
-    status_->setText(ui("Профиль экспортирован."));
 }
 
 void MainWindow::loadProfile() {
@@ -1157,7 +1679,11 @@ void MainWindow::loadProfile() {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly) || file.size() > 20000)
         throw std::runtime_error("Не удалось открыть профиль MK87.");
-    const auto profile = QJsonDocument::fromJson(file.readAll()).object();
+    stageProfile(QJsonDocument::fromJson(file.readAll()).object());
+    status_->setText(ui("Профиль загружен для предпросмотра. Запишите нужные изменения во вкладках."));
+}
+
+void MainWindow::stageProfile(const QJsonObject& profile) {
     const auto format = profile.value("format").toString();
     const auto model = format == "ajazz-mk87-configurator" ? QStringLiteral("mk87") : profile.value("model").toString();
     if ((format != "ajazz-configurator" && format != "ajazz-mk87-configurator") || profile.value("version").toInt() != 1)
@@ -1185,5 +1711,103 @@ void MainWindow::loadProfile() {
     updateKeys();
     loadLightingControls();
     updateColors();
-    status_->setText(ui("Профиль загружен для предпросмотра. Запишите нужные изменения во вкладках."));
+}
+
+void MainWindow::saveNamedProfile() {
+    bool accepted = false;
+    const auto name = QInputDialog::getText(this, ui("Профили трея"), ui("Имя профиля"),
+                                            QLineEdit::Normal, {}, &accepted).trimmed();
+    if (!accepted || name.isEmpty())
+        return;
+    QSettings settings;
+    const auto key = demo_ ? "demoTrayProfiles" : "trayProfiles";
+    auto profiles = settings.value(key).toMap();
+    if (profiles.contains(name) && QMessageBox::question(this, ui("Профили трея"),
+            ui("Заменить профиль «%1»?").arg(name), QMessageBox::Yes | QMessageBox::No,
+            QMessageBox::No) != QMessageBox::Yes)
+        return;
+    profiles.insert(name, QJsonDocument(captureProfile()).toJson(QJsonDocument::Compact));
+    settings.setValue(key, profiles);
+    settings.sync();
+    if (settings.status() != QSettings::NoError)
+        throw std::runtime_error("Не удалось сохранить профиль.");
+    status_->setText(ui("Профиль «%1» добавлен в меню трея.").arg(name));
+}
+
+void MainWindow::removeNamedProfile() {
+    QSettings settings;
+    const auto key = demo_ ? "demoTrayProfiles" : "trayProfiles";
+    auto profiles = settings.value(key).toMap();
+    if (profiles.isEmpty())
+        return;
+    bool accepted = false;
+    const auto name = QInputDialog::getItem(this, ui("Профили трея"), ui("Какой профиль удалить?"),
+                                            profiles.keys(), 0, false, &accepted);
+    if (!accepted)
+        return;
+    profiles.remove(name);
+    settings.setValue(key, profiles);
+    settings.sync();
+    status_->setText(settings.status() == QSettings::NoError ? ui("Профиль «%1» удалён.").arg(name)
+                                                            : ui("Не удалось удалить профиль."));
+}
+
+void MainWindow::updateTrayProfiles(QMenu* menu) {
+    menu->clear();
+    const auto profiles = QSettings().value(demo_ ? "demoTrayProfiles" : "trayProfiles").toMap();
+    if (profiles.isEmpty()) {
+        menu->addAction(ui("Сохранённых профилей нет"))->setEnabled(false);
+        return;
+    }
+    for (auto it = profiles.cbegin(); it != profiles.cend(); ++it) {
+        const auto name = it.key();
+        const auto data = it.value().toByteArray();
+        auto* action = menu->addAction(QString(name).replace("&", "&&"));
+        action->setEnabled(keyboard_ && deviceResponding_ && isEnabled());
+        connect(action, &QAction::triggered, this, [this, name, data] { applyNamedProfile(name, data); });
+    }
+    menu->addSeparator();
+    auto* remove = menu->addAction(ui("Удалить профиль…"));
+    remove->setEnabled(isEnabled());
+    connect(remove, &QAction::triggered, this, [this] { removeNamedProfile(); });
+}
+
+void MainWindow::applyNamedProfile(const QString& name, const QByteArray& data) {
+    if (!keyboard_ || !deviceResponding_)
+        return;
+    if (lightingEdited_ || draftLightingSchedule_ != lightingSchedule_
+        || edited_.layers[0] != baseline_.layers[0] || edited_.layers[1] != baseline_.layers[1]) {
+        if (isMinimized())
+            showNormal();
+        else
+            show();
+        raise();
+        activateWindow();
+        status_->setText(ui("Перед переключением профиля запишите или отмените текущие правки."));
+        return;
+    }
+    perform([this, name, data] {
+        stageProfile(QJsonDocument::fromJson(data).object());
+        const bool skipFn = keyboard_->viaReceiver();
+        if (skipFn)
+            edited_.layers[1] = baseline_.layers[1];
+        for (int layer = 0; layer < (skipFn ? 1 : 2); ++layer) {
+            if (edited_.layers[layer] != baseline_.layers[layer]) {
+                baseline_.layers[layer] = keyboard_->applyLayer(layer == 1, baseline_.layers[layer], edited_.layers[layer]);
+                edited_.layers[layer] = baseline_.layers[layer];
+            }
+        }
+        updateKeys();
+        if (lightingEdited_)
+            writeLighting();
+        else if (scheduledStreamActive_)
+            stopScheduledStream();
+        if (lightingSchedule_.enabled)
+            manualLightingPeriod_ = lightingSchedule_.periodAt(QDateTime::currentDateTime());
+        const auto message = (skipFn ? ui("Профиль «%1» применён. Для записи Fn нужен кабель.")
+                                     : ui("Профиль «%1» применён.")).arg(name);
+        status_->setText(message);
+        if (tray_ && !isVisible() && QSystemTrayIcon::supportsMessages())
+            tray_->showMessage(ui("Профили трея"), message);
+    });
 }
